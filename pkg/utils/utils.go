@@ -30,13 +30,20 @@ var getByScheme = map[string]func(*url.URL) ([]byte, error){
 	},
 }
 
+// logListHttpClient fetches the log list. It has a timeout so a stalled
+// download can't hang startup or a refresh forever.
+var logListHttpClient = &http.Client{Timeout: 30 * time.Second}
+
 // readHTTP fetches and reads data from an HTTP-based URL.
 func readHTTP(u *url.URL) ([]byte, error) {
-	resp, err := http.Get(u.String())
+	resp, err := logListHttpClient.Get(u.String())
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected status %s", resp.Status)
+	}
 	return io.ReadAll(resp.Body)
 }
 
@@ -74,7 +81,8 @@ func createLogClient(key []byte, url string) (*client.LogClient, error) {
 	return c, nil
 }
 
-func PopulateLogs(logListURL string) ([]types.CtLog, error) {
+// FetchLogList downloads the raw log list JSON.
+func FetchLogList(logListURL string) ([]byte, error) {
 	u, err := url.Parse(logListURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse URL: %v", err)
@@ -83,12 +91,26 @@ func PopulateLogs(logListURL string) ([]types.CtLog, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get log list data: %v", err)
 	}
-	// Get data for all usable logs.
+	return body, nil
+}
+
+func PopulateLogs(logListURL string) ([]types.CtLog, error) {
+	body, err := FetchLogList(logListURL)
+	if err != nil {
+		return nil, err
+	}
+	return LogsFromJSON(body)
+}
+
+// LogsFromJSON builds clients for the RFC 6962 logs in a log list that can
+// still receive new entries. Read-only, retired and rejected logs are left
+// out: they are frozen or gone, so there is nothing new to read from them.
+func LogsFromJSON(body []byte) ([]types.CtLog, error) {
 	logList, err := loglist3.NewFromJSON(body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse JSON: %v", err)
 	}
-	usable := logList.SelectByStatus([]loglist3.LogStatus{loglist3.UsableLogStatus, loglist3.PendingLogStatus, loglist3.ReadOnlyLogStatus, loglist3.QualifiedLogStatus, loglist3.RetiredLogStatus})
+	usable := logList.SelectByStatus([]loglist3.LogStatus{loglist3.UsableLogStatus, loglist3.PendingLogStatus, loglist3.QualifiedLogStatus})
 	var logs []types.CtLog
 	for _, operator := range usable.Operators {
 		for _, log := range operator.Logs {
@@ -108,32 +130,52 @@ func PopulateLogs(logListURL string) ([]types.CtLog, error) {
 	return logs, nil
 }
 
-// Checks if a domain is a subdomain of any root domain in the global map
-func IsSubdomain(domain string, rootDomains map[string]bool) bool {
-	if _, ok := rootDomains[domain]; ok {
-		return true
-	}
-
-	parts := strings.Split(domain, ".")
-	for i := range parts {
-		parentDomain := strings.Join(parts[i:], ".")
-		if _, ok := rootDomains[parentDomain]; ok {
-			return true
-		}
-	}
-
-	return false
+// NormalizeDomain lowercases a name and strips surrounding whitespace, a
+// leading wildcard label and a trailing dot, so "*.Example.com." becomes
+// "example.com".
+func NormalizeDomain(domain string) string {
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	domain = strings.TrimPrefix(domain, "*.")
+	return strings.TrimSuffix(domain, ".")
 }
 
-func JsonOutput(cert *x509.Certificate) {
-	certInfo := types.CertificateInfo{
+// MatchRoot returns the root domain that domain is equal to or a subdomain
+// of, if any.
+func MatchRoot(domain string, rootDomains map[string]bool) (string, bool) {
+	if domain == "" || len(rootDomains) == 0 {
+		return "", false
+	}
+	for parent := domain; ; {
+		if rootDomains[parent] {
+			return parent, true
+		}
+		i := strings.IndexByte(parent, '.')
+		if i < 0 {
+			return "", false
+		}
+		parent = parent[i+1:]
+	}
+}
+
+// Checks if a domain is a subdomain of any root domain in the given map
+func IsSubdomain(domain string, rootDomains map[string]bool) bool {
+	_, ok := MatchRoot(domain, rootDomains)
+	return ok
+}
+
+// CertInfo builds the JSON output record for a certificate.
+func CertInfo(cert *x509.Certificate) types.CertificateInfo {
+	return types.CertificateInfo{
 		CommonName:   cert.Subject.CommonName,
 		Organization: cert.Subject.Organization,
 		SAN:          cert.DNSNames,
 		Domains:      append([]string{cert.Subject.CommonName}, cert.DNSNames...),
 		Source:       "rfc6962",
 	}
-	outputJson, _ := json.Marshal(certInfo)
+}
+
+func JsonOutput(cert *x509.Certificate) {
+	outputJson, _ := json.Marshal(CertInfo(cert))
 	fmt.Println(string(outputJson))
 }
 
@@ -155,6 +197,18 @@ type StaticLogEntry struct {
 	SubmissionURL string `json:"submission_url"`
 	URL           string `json:"url"`
 	Key           string `json:"key"`
+	// State has a single key naming the log's current state, e.g. "usable".
+	State map[string]json.RawMessage `json:"state"`
+}
+
+// active reports whether the log can still receive new entries.
+func (l StaticLogEntry) active() bool {
+	for _, state := range []string{"readonly", "retired", "rejected"} {
+		if _, ok := l.State[state]; ok {
+			return false
+		}
+	}
+	return true
 }
 
 // staticHttpClient is a shared HTTP client for static CT log operations
@@ -174,15 +228,16 @@ var staticHttpClient = &http.Client{
 
 // PopulateStaticLogs parses the log list and returns static/tiled CT logs
 func PopulateStaticLogs(logListURL string) ([]types.StaticCtLog, error) {
-	u, err := url.Parse(logListURL)
+	body, err := FetchLogList(logListURL)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse URL: %v", err)
+		return nil, err
 	}
-	body, err := readURL(u)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get log list data: %v", err)
-	}
+	return StaticLogsFromJSON(body)
+}
 
+// StaticLogsFromJSON builds clients for the static/tiled logs in a log list
+// that can still receive new entries.
+func StaticLogsFromJSON(body []byte) ([]types.StaticCtLog, error) {
 	var logList StaticLogList
 	if err := json.Unmarshal(body, &logList); err != nil {
 		return nil, fmt.Errorf("failed to parse JSON: %v", err)
@@ -191,8 +246,8 @@ func PopulateStaticLogs(logListURL string) ([]types.StaticCtLog, error) {
 	var logs []types.StaticCtLog
 	for _, operator := range logList.Operators {
 		for _, log := range operator.TiledLogs {
-			// Skip logs without monitoring URL
-			if log.MonitoringURL == "" {
+			// Skip logs without monitoring URL, and frozen or dead ones
+			if log.MonitoringURL == "" || !log.active() {
 				continue
 			}
 

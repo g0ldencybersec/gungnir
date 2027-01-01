@@ -36,6 +36,8 @@ type CertificateInfo struct {
 	Source       string   `json:"source"`
 }
 
+// GungnirMessage is the message shape the old actor output sent. It is kept
+// so callers that moved to Options.OnDomain can keep sending the same type.
 type GungnirMessage struct {
 	Domain string
 }

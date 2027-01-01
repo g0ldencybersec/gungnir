@@ -27,11 +27,11 @@ go install github.com/g0ldencybersec/gungnir/cmd/gungnir@latest
 ```sh
 Usage of gungnir:
   -debug  Debug CT logs to see if you are keeping up
-  -f      Monitor the root domain file for updates and restart the scan. requires the -r flag
+  -f      Monitor the root domain file for updates and reload it. requires the -r flag
   -j      JSONL output cert info
-  -nc     NATs subject to publish domains to
-  -ns     NATs subject to publish domains to
-  -nu     NATs URL to publish domains to
+  -nc     NATs credentials file (optional)
+  -ns     NATs subject to publish domains to (requires -nu)
+  -nu     NATs URL to publish domains to (requires -ns)
   -o      Directory to store output files (one per hostname, requires -r flag)
   -r      Path to the list of root domains to filter against
   -v      Output go logs (500/429 errors) to command line
@@ -49,6 +49,28 @@ To run the tool, use a text file of root domains you want to monitor: `roots.txt
 ```
 
 Once the tool starts and initializes, it will print domains to stdout. So feel free to pipe the output into your favorite tool!
+
+## Using Gungnir as a library
+
+Gungnir can be embedded in another Go program. Give it a callback instead of an output flag, run it with a context, and update the root domains whenever you like:
+
+```go
+r, err := runner.NewRunner(&runner.Options{
+	OnDomain: func(domain string) {
+		// Called for every matching name. Names are lowercased, have any
+		// leading "*." removed, and recently seen names are skipped.
+	},
+})
+if err != nil {
+	log.Fatal(err)
+}
+r.SetRootDomains([]string{"example.com"})
+
+// Returns once ctx is cancelled and everything has stopped.
+r.RunContext(ctx)
+```
+
+`SetRootDomains` can be called again at any time while the runner is scanning; the new list takes effect immediately.
 
 ## Warranty
 

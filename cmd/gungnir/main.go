@@ -1,7 +1,12 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"log"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/g0ldencybersec/gungnir/pkg/runner"
 )
@@ -17,5 +22,13 @@ func main() {
 		log.Fatalf("Error creating runner: %v", err)
 	}
 
-	runner.Run()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-ctx.Done()
+		fmt.Fprintf(os.Stderr, "Shutdown signal received\n")
+		// Restore default handling so a second signal exits immediately.
+		stop()
+	}()
+
+	runner.RunContext(ctx)
 }

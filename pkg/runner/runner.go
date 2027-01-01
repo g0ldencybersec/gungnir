@@ -12,11 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
-	"filippo.io/sunlight"
-	"github.com/anthdm/hollywood/actor"
 	"github.com/g0ldencybersec/gungnir/pkg/utils"
 	ct "github.com/google/certificate-transparency-go"
 	"github.com/google/certificate-transparency-go/x509"
@@ -38,22 +37,69 @@ var (
 	}
 )
 
+const (
+	// logListRefreshInterval is how often the log list is re-fetched so a
+	// long-running process picks up newly added logs.
+	logListRefreshInterval = 6 * time.Hour
+
+	// sthRetryDelay is the wait after a failed tree head fetch.
+	sthRetryDelay = 60 * time.Second
+
+	// staticRetryDelay is the wait after a static log read fails.
+	staticRetryDelay = 30 * time.Second
+
+	// watchDebounce groups a burst of writes to the root list into one reload.
+	watchDebounce = 250 * time.Millisecond
+
+	// natsFlushTimeout bounds the final flush of buffered publishes.
+	natsFlushTimeout = 5 * time.Second
+
+	// Recently emitted names are remembered for between one and two of
+	// these periods (or until this many names have been seen).
+	recentMaxAge  = time.Hour
+	recentMaxSize = 200_000
+)
+
 type Runner struct {
-	options     *Options
-	logClients  []types.CtLog
-	rootDomains map[string]bool
-	// followFile     map[string]bool
-	rateLimitMap     map[string]time.Duration
-	entryTasksChan   chan types.EntryTask
-	watcher          *fsnotify.Watcher
-	restartChan      chan struct{}
-	outputMutex      sync.Mutex
-	natsPub          bool
-	natsConn         *nats.Conn
-	actorPID         *actor.PID
-	useActor         bool
-	actorEngine      *actor.Engine
+	options          *Options
+	logClients       []types.CtLog
 	staticLogClients []types.StaticCtLog
+
+	// rootDomains is replaced as a whole and never modified in place, so
+	// the scanners can read it while SetRootDomains swaps in a new list.
+	rootDomains atomic.Pointer[map[string]bool]
+	// filterRoots is set once a root list has been configured, even an
+	// empty one.
+	filterRoots atomic.Bool
+
+	rateLimitMap   map[string]time.Duration
+	entryTasksChan chan types.EntryTask
+	watcher        *fsnotify.Watcher
+	outputMutex    sync.Mutex
+	natsConn       *nats.Conn
+	recent         *recentSet
+}
+
+// SetRootDomains replaces the root domains that discovered names are
+// filtered against. It is safe to call at any time, including while the
+// runner is scanning, and takes effect immediately without restarting it.
+func (r *Runner) SetRootDomains(domains []string) {
+	roots := make(map[string]bool, len(domains))
+	for _, domain := range domains {
+		if domain = utils.NormalizeDomain(domain); domain != "" {
+			roots[domain] = true
+		}
+	}
+	r.rootDomains.Store(&roots)
+	r.filterRoots.Store(true)
+}
+
+// roots returns the current root domains. The map must not be modified.
+func (r *Runner) roots() map[string]bool {
+	if roots := r.rootDomains.Load(); roots != nil {
+		return *roots
+	}
+	return nil
 }
 
 func (r *Runner) loadRootDomains() error {
@@ -67,58 +113,114 @@ func (r *Runner) loadRootDomains() error {
 	}
 	defer file.Close()
 
-	r.rootDomains = make(map[string]bool)
+	var domains []string
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
-		r.rootDomains[scanner.Text()] = true
+		domains = append(domains, scanner.Text())
 	}
 
 	if err := scanner.Err(); err != nil {
 		return fmt.Errorf("error reading root domains file: %v", err)
 	}
 
+	r.SetRootDomains(domains)
 	return nil
 }
 
+// setupFileWatcher watches the directory holding the root list rather than
+// the file itself, so the watch survives the file being replaced by a rename
+// (editors and atomic writes do this).
 func (r *Runner) setupFileWatcher() error {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		return err
 	}
 
+	if err := watcher.Add(filepath.Dir(r.options.RootList)); err != nil {
+		watcher.Close()
+		return err
+	}
+
 	r.watcher = watcher
+	return nil
+}
 
-	go func() {
-		for {
-			select {
-			case event, ok := <-watcher.Events:
-				if !ok {
-					return
-				}
-				if event.Op&fsnotify.Write == fsnotify.Write {
-					if err := r.loadRootDomains(); err != nil {
-						log.Printf("Error reloading domains: %v", err)
-						continue
-					}
-					r.restartChan <- struct{}{}
-				}
-			case err, ok := <-watcher.Errors:
-				if !ok {
-					return
-				}
-				log.Printf("Watcher error: %v", err)
+// watchRootList reloads the root list when the file changes. Scanning is not
+// interrupted: the new list simply replaces the old one.
+func (r *Runner) watchRootList(ctx context.Context) {
+	target := filepath.Clean(r.options.RootList)
+
+	var timer *time.Timer
+	var reload <-chan time.Time
+
+	for {
+		select {
+		case <-ctx.Done():
+			if timer != nil {
+				timer.Stop()
 			}
+			return
+		case event, ok := <-r.watcher.Events:
+			if !ok {
+				return
+			}
+			if filepath.Clean(event.Name) != target || event.Op&(fsnotify.Write|fsnotify.Create) == 0 {
+				continue
+			}
+			// A single save can be many writes: wait for them to settle.
+			if timer == nil {
+				timer = time.NewTimer(watchDebounce)
+			} else {
+				timer.Reset(watchDebounce)
+			}
+			reload = timer.C
+		case <-reload:
+			reload = nil
+			if err := r.loadRootDomains(); err != nil {
+				log.Printf("Error reloading domains: %v", err)
+				continue
+			}
+			fmt.Fprintf(os.Stderr, "Reloaded root domains: %d loaded\n", len(r.roots()))
+		case err, ok := <-r.watcher.Errors:
+			if !ok {
+				return
+			}
+			log.Printf("Watcher error: %v", err)
 		}
-	}()
+	}
+}
 
-	return watcher.Add(r.options.RootList)
+// fetchLogs downloads the log list once and builds clients for both kinds of
+// log. A failure to parse the static logs is not fatal.
+func fetchLogs() ([]types.CtLog, []types.StaticCtLog, error) {
+	body, err := utils.FetchLogList(logListUrl)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	logs, err := utils.LogsFromJSON(body)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	staticLogs, err := utils.StaticLogsFromJSON(body)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: failed to populate static logs: %v\n", err)
+		staticLogs = nil
+	}
+
+	return logs, staticLogs, nil
 }
 
 func NewRunner(options *Options) (*Runner, error) {
 	runner := &Runner{
-		options:     options,
-		rootDomains: make(map[string]bool),
-		restartChan: make(chan struct{}),
+		options:      options,
+		rateLimitMap: defaultRateLimitMap,
+		recent:       newRecentSet(recentMaxSize, recentMaxAge),
+	}
+
+	if options.RootDomains != nil {
+		runner.SetRootDomains(options.RootDomains)
 	}
 
 	if err := runner.loadRootDomains(); err != nil {
@@ -126,129 +228,194 @@ func NewRunner(options *Options) (*Runner, error) {
 	}
 
 	// Verify that we have root domains if output directory is specified
-	if runner.options.OutputDir != "" && len(runner.rootDomains) == 0 {
+	if options.OutputDir != "" && len(runner.roots()) == 0 {
 		return nil, fmt.Errorf("output directory specified but no root domains loaded")
 	}
 
-	if runner.options.WatchFile {
-		if err := runner.setupFileWatcher(); err != nil {
-			return nil, fmt.Errorf("failed to setup file watcher: %v", err)
-		}
+	if options.WatchFile && options.RootList == "" {
+		return nil, fmt.Errorf("watching for updates requires a root domain file")
+	}
+
+	// A half-configured NATS output used to fall back to stdout silently.
+	if (options.NatsSubject == "") != (options.NatsUrl == "") {
+		return nil, fmt.Errorf("NATS output needs both a subject and a URL")
+	}
+	if options.NatsCredFile != "" && options.NatsUrl == "" {
+		return nil, fmt.Errorf("NATS credentials given without a NATS subject and URL")
 	}
 
 	var err error
-	runner.logClients, err = utils.PopulateLogs(logListUrl)
+	runner.logClients, runner.staticLogClients, err = fetchLogs()
 	if err != nil {
 		return nil, fmt.Errorf("failed to populate logs: %v", err)
 	}
 
-	// Populate static CT logs (tiled logs)
-	runner.staticLogClients, err = utils.PopulateStaticLogs(logListUrl)
-	if err != nil {
-		// Log the error but don't fail - static logs are supplementary
-		fmt.Fprintf(os.Stderr, "Warning: failed to populate static logs: %v\n", err)
-		runner.staticLogClients = []types.StaticCtLog{}
-	}
+	runner.entryTasksChan = make(chan types.EntryTask, max(len(runner.logClients), 1)*100)
 
 	// NATS setup if needed
-	if runner.options.NatsSubject != "" && runner.options.NatsUrl != "" && runner.options.NatsCredFile != "" {
-		nc, err := nats.Connect(runner.options.NatsUrl, nats.UserCredentials(runner.options.NatsCredFile))
+	if options.NatsUrl != "" {
+		natsOptions := []nats.Option{
+			// Keep trying to reconnect for as long as we are running,
+			// instead of giving up and leaving a scanner that can't publish.
+			nats.MaxReconnects(-1),
+			nats.ReconnectWait(2 * time.Second),
+			nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
+				log.Printf("NATS disconnected: %v", err)
+			}),
+			nats.ReconnectHandler(func(nc *nats.Conn) {
+				log.Printf("NATS reconnected to %s", nc.ConnectedUrl())
+			}),
+		}
+		if options.NatsCredFile != "" {
+			natsOptions = append(natsOptions, nats.UserCredentials(options.NatsCredFile))
+		}
+
+		nc, err := nats.Connect(options.NatsUrl, natsOptions...)
 		if err != nil {
-			return nil, fmt.Errorf("failed to make nats connectoin: %v", err)
+			return nil, fmt.Errorf("failed to make nats connection: %v", err)
 		}
-
 		runner.natsConn = nc
-		runner.natsPub = true
-	} else {
-		runner.natsConn = nil
-		runner.natsPub = false
 	}
 
-	if runner.options.ActorPID != nil {
-		runner.useActor = true
-		runner.actorPID = runner.options.ActorPID
-
-		if runner.options.ActorEngine != nil {
-			runner.actorEngine = runner.options.ActorEngine
-		} else {
-			log.Println("No actor engine provided, creating a new one")
-			// Fall back to creating a new engine if none is provided
-			runner.actorEngine, err = actor.NewEngine(actor.EngineConfig{})
-			if err != nil {
-				return nil, fmt.Errorf("failed to create actor engine: %v", err)
+	// Set up last so nothing is left running if an earlier step fails.
+	if options.WatchFile {
+		if err := runner.setupFileWatcher(); err != nil {
+			if runner.natsConn != nil {
+				runner.natsConn.Close()
 			}
+			return nil, fmt.Errorf("failed to setup file watcher: %v", err)
 		}
 	}
-
-	runner.entryTasksChan = make(chan types.EntryTask, len(runner.logClients)*100)
-	runner.rateLimitMap = defaultRateLimitMap
 
 	return runner, nil
 }
-func (r *Runner) Run() {
-	var wg sync.WaitGroup
-	ctx, cancel := context.WithCancel(context.Background())
 
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+// Run scans until the process receives SIGINT or SIGTERM. Programs that
+// embed the runner and handle signals themselves should use RunContext.
+func (r *Runner) Run() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	go func() {
-		for {
-			select {
-			case <-signals:
-				fmt.Fprintf(os.Stderr, "Shutdown signal received\n")
-				cancel()
-				return
-			case <-r.restartChan:
-				fmt.Fprintf(os.Stderr, "Restarting scan due to file update\n")
-				cancel()
-				ctx, cancel = context.WithCancel(context.Background())
-				go r.startScan(ctx, &wg)
-			}
-		}
+		<-ctx.Done()
+		fmt.Fprintf(os.Stderr, "Shutdown signal received\n")
 	}()
 
-	r.startScan(ctx, &wg)
-
-	wg.Wait()
-	close(r.entryTasksChan)
-	if r.watcher != nil {
-		r.watcher.Close()
-	}
-	r.natsConn.Close()
-	fmt.Fprintf(os.Stderr, "Gracefully shutdown all routines\n")
+	r.RunContext(ctx)
 }
 
-func (r *Runner) startScan(ctx context.Context, wg *sync.WaitGroup) {
-	// Start entry workers
-	for i := 0; i < len(r.logClients); i++ {
+// RunContext scans until ctx is cancelled, then waits for every goroutine it
+// started, flushes any buffered NATS publishes and returns. A Runner can
+// only be run once.
+func (r *Runner) RunContext(ctx context.Context) {
+	var wg sync.WaitGroup
+	spawn := func(fn func()) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r.entryWorker(ctx)
+			fn()
 		}()
 	}
 
-	// Start scanning logs
-	for _, ctl := range r.logClients {
-		wg.Add(1)
-		go r.scanLog(ctx, ctl, wg)
+	if r.watcher != nil {
+		spawn(func() { r.watchRootList(ctx) })
 	}
 
-	// Start scanning static CT logs
-	for _, staticLog := range r.staticLogClients {
-		wg.Add(1)
-		go r.scanStaticLog(ctx, staticLog, wg)
+	// Start entry workers
+	for range max(len(r.logClients), 4) {
+		spawn(func() { r.entryWorker(ctx) })
+	}
+
+	// Start a scanner for every log we are not already following. Only this
+	// goroutine touches the set, and only it adds to the WaitGroup.
+	following := make(map[string]bool)
+	startScans := func(logs []types.CtLog, staticLogs []types.StaticCtLog) (started int) {
+		for _, ctl := range logs {
+			key := "rfc6962:" + ctl.Client.BaseURI()
+			if following[key] {
+				continue
+			}
+			following[key] = true
+			spawn(func() { r.scanLog(ctx, ctl) })
+			started++
+		}
+		for _, staticLog := range staticLogs {
+			key := "static:" + staticLog.MonitoringURL
+			if following[key] {
+				continue
+			}
+			following[key] = true
+			spawn(func() { r.scanStaticLog(ctx, staticLog) })
+			started++
+		}
+		return started
+	}
+	startScans(r.logClients, r.staticLogClients)
+
+	// Pick up logs added to the log list while we are running.
+	refresh := time.NewTicker(logListRefreshInterval)
+	defer refresh.Stop()
+
+refreshLoop:
+	for {
+		select {
+		case <-ctx.Done():
+			break refreshLoop
+		case <-refresh.C:
+			logs, staticLogs, err := fetchLogs()
+			if err != nil {
+				log.Printf("Error refreshing log list: %v", err)
+				continue
+			}
+			if started := startScans(logs, staticLogs); started > 0 {
+				fmt.Fprintf(os.Stderr, "Log list refreshed: following %d new logs\n", started)
+			}
+		}
+	}
+
+	wg.Wait()
+
+	if r.watcher != nil {
+		r.watcher.Close()
+	}
+	if r.natsConn != nil {
+		// Publishes are buffered: flush them before closing.
+		if err := r.natsConn.FlushTimeout(natsFlushTimeout); err != nil {
+			log.Printf("Error flushing NATS: %v", err)
+		}
+		r.natsConn.Close()
+	}
+	fmt.Fprintf(os.Stderr, "Gracefully shutdown all routines\n")
+}
+
+// sleep waits for d, returning false early if ctx is cancelled.
+func sleep(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// enqueue hands a batch of entries to the entry workers. It returns false if
+// ctx was cancelled first, so a full queue can't block shutdown.
+func (r *Runner) enqueue(ctx context.Context, task types.EntryTask) bool {
+	select {
+	case r.entryTasksChan <- task:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
 func (r *Runner) entryWorker(ctx context.Context) {
 	for {
 		select {
-		case task, ok := <-r.entryTasksChan:
-			if !ok {
-				return // Channel closed, terminate the goroutine
-			}
+		case task := <-r.entryTasksChan:
 			r.processEntries(task.Entries, task.Index)
 		case <-ctx.Done():
 			return // Context cancelled, terminate the goroutine
@@ -256,9 +423,7 @@ func (r *Runner) entryWorker(ctx context.Context) {
 	}
 }
 
-func (r *Runner) scanLog(ctx context.Context, ctl types.CtLog, wg *sync.WaitGroup) {
-	defer wg.Done()
-
+func (r *Runner) scanLog(ctx context.Context, ctl types.CtLog) {
 	tickerDuration := time.Second // Default duration
 	for key := range r.rateLimitMap {
 		if strings.Contains(ctl.Name, key) {
@@ -270,29 +435,27 @@ func (r *Runner) scanLog(ctx context.Context, ctl types.CtLog, wg *sync.WaitGrou
 	// Is this a google log?
 	IsGoogleLog := strings.Contains(ctl.Name, "Google")
 
-	ticker := time.NewTicker(tickerDuration)
-	defer ticker.Stop()
-
 	var start, end int64
-	var err error
 
-	// Retry fetching the initial STH with context-aware back-off
-	for retries := 0; retries < 3; retries++ {
-		if err = r.fetchAndUpdateSTH(ctx, ctl, &end); err != nil {
-			if r.options.Verbose {
-				fmt.Fprintf(os.Stderr, "Retry %d: Failed to get initial STH for log %s: %v\n", retries+1, ctl.Client.BaseURI(), err)
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(60 * time.Second): // Wait with context awareness
-				continue
-			}
+	// Keep trying until we get an initial STH: a log that is down when we
+	// start should be followed once it comes back, not abandoned.
+	for attempt := 1; ; attempt++ {
+		err := r.fetchAndUpdateSTH(ctx, ctl, &end)
+		if err == nil {
+			break
 		}
-		break
+		if r.options.Verbose {
+			fmt.Fprintf(os.Stderr, "Attempt %d: Failed to get initial STH for log %s: %v\n", attempt, ctl.Client.BaseURI(), err)
+		}
+		if !sleep(ctx, sthRetryDelay) {
+			return
+		}
 	}
 
-	start = end - 20
+	start = max(end-20, 0)
+
+	ticker := time.NewTicker(tickerDuration)
+	defer ticker.Stop()
 
 	for {
 		select {
@@ -300,14 +463,12 @@ func (r *Runner) scanLog(ctx context.Context, ctl types.CtLog, wg *sync.WaitGrou
 			return
 		case <-ticker.C:
 			if start >= end {
-				if err = r.fetchAndUpdateSTH(ctx, ctl, &end); err != nil {
+				if err := r.fetchAndUpdateSTH(ctx, ctl, &end); err != nil {
 					if r.options.Verbose {
 						fmt.Fprintf(os.Stderr, "Failed to update STH: %v\n", err)
 					}
-					select {
-					case <-ctx.Done():
+					if !sleep(ctx, sthRetryDelay) {
 						return
-					case <-time.After(60 * time.Second): // Wait with context awareness
 					}
 					continue
 				}
@@ -329,52 +490,47 @@ func (r *Runner) scanLog(ctx context.Context, ctl types.CtLog, wg *sync.WaitGrou
 					entries, err := ctl.Client.GetRawEntries(ctx, start, batchEnd)
 					if err != nil {
 						if r.options.Verbose {
-							fmt.Fprintf(os.Stderr, "Error fetching entries for %s: %v", ctl.Name, err)
+							fmt.Fprintf(os.Stderr, "Error fetching entries for %s: %v\n", ctl.Name, err)
 						}
-						select {
-						case <-ctx.Done():
+						if !sleep(ctx, 30*time.Second) {
 							return
-						case <-time.After(30 * time.Second): // Wait with context awareness
 						}
 						break // Break this loop on error, wait for the next ticker tick.
 					}
 
-					if len(entries.Entries) > 0 {
-						r.entryTasksChan <- types.EntryTask{
-							Entries: entries,
-							Index:   start,
-						}
-						start += int64(len(entries.Entries))
-					} else {
+					if len(entries.Entries) == 0 {
 						break // No more entries to process, break the loop.
 					}
-				}
-				continue // Continue with the outer loop.
-			} else { // Non Google handler
-				entries, err := ctl.Client.GetRawEntries(ctx, start, end)
-				if err != nil {
-					if r.options.Verbose {
-						fmt.Fprintf(os.Stderr, "Error fetching entries for %s: %v", ctl.Name, err)
-					}
-					select {
-					case <-ctx.Done():
+					if !r.enqueue(ctx, types.EntryTask{Entries: entries, Index: start}) {
 						return
-					case <-time.After(60 * time.Second): // Wait with context awareness
-					}
-					continue
-				}
-
-				if len(entries.Entries) > 0 {
-					r.entryTasksChan <- types.EntryTask{
-						Entries: entries,
-						Index:   start,
 					}
 					start += int64(len(entries.Entries))
 				}
+				continue // Continue with the outer loop.
+			}
+
+			// Non Google handler
+			entries, err := ctl.Client.GetRawEntries(ctx, start, end)
+			if err != nil {
+				if r.options.Verbose {
+					fmt.Fprintf(os.Stderr, "Error fetching entries for %s: %v\n", ctl.Name, err)
+				}
+				if !sleep(ctx, 60*time.Second) {
+					return
+				}
+				continue
+			}
+
+			if len(entries.Entries) > 0 {
+				if !r.enqueue(ctx, types.EntryTask{Entries: entries, Index: start}) {
+					return
+				}
+				start += int64(len(entries.Entries))
 			}
 		}
 	}
 }
+
 func (r *Runner) fetchAndUpdateSTH(ctx context.Context, ctl types.CtLog, end *int64) error {
 	wsth, err := ctl.Client.GetSTH(ctx)
 	if err != nil {
@@ -412,175 +568,101 @@ func (r *Runner) getStaticTreeEnd(ctx context.Context, client *types.StaticCtLog
 	return treeSize, nil
 }
 
-// scanStaticLog monitors a static/tiled CT log and processes entries
-func (r *Runner) scanStaticLog(ctx context.Context, staticLog types.StaticCtLog, wg *sync.WaitGroup) {
-	defer wg.Done()
+// scanStaticLog monitors a static/tiled CT log and processes entries. Errors
+// are retried after a pause: it only returns when ctx is cancelled.
+func (r *Runner) scanStaticLog(ctx context.Context, staticLog types.StaticCtLog) {
+	// Get initial tree end
+	var end int64
+	for {
+		var err error
+		end, err = r.getStaticTreeEnd(ctx, &staticLog)
+		if err == nil {
+			break
+		}
+		if r.options.Verbose {
+			fmt.Fprintf(os.Stderr, "Error getting tree size for static log %s: %v\n", staticLog.Name, err)
+		}
+		if !sleep(ctx, staticRetryDelay) {
+			return
+		}
+	}
+
+	// Start slightly behind to catch recent entries
+	start := max(end-200, 0)
 
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
-	// Get initial tree end
-	end, err := r.getStaticTreeEnd(ctx, &staticLog)
-	if err != nil {
-		if r.options.Verbose {
-			fmt.Fprintf(os.Stderr, "Error getting tree size for static log %s: %v\n", staticLog.Name, err)
-		}
-		return
-	}
-
-	// Start slightly behind to catch recent entries
-	start := end - 200
-	if start < 0 {
-		start = 0
-	}
-
-	// Helper function to process entries
-	processStaticEntries := func() bool {
-		if ctx.Err() != nil {
-			return false
-		}
-
-		for i, entry := range staticLog.Client.UnauthenticatedTrimmedEntries(ctx, start, end) {
-			select {
-			case <-ctx.Done():
-				return false
-			default:
-			}
-
-			// Process CommonName
-			if entry.Subject.CommonName != "" {
-				r.outputStaticDomain(entry.Subject.CommonName, entry)
-			}
-
-			// Process DNS SANs
-			for _, dnsName := range entry.DNS {
-				if dnsName != entry.Subject.CommonName {
-					r.outputStaticDomain(dnsName, entry)
-				}
-			}
-
-			start = i + 1
-		}
-
-		if err := staticLog.Client.Err(); err != nil {
-			if r.options.Verbose {
-				fmt.Fprintf(os.Stderr, "Error reading entries for static log %s: %v\n", staticLog.Name, err)
-			}
-			return false
-		}
-
-		// Update positions
-		start = end
-		end, err = r.getStaticTreeEnd(ctx, &staticLog)
-		if err != nil {
-			if r.options.Verbose {
-				fmt.Fprintf(os.Stderr, "Error getting tree end for static log %s: %v\n", staticLog.Name, err)
-			}
-			return false
-		}
-		return true
-	}
-
-	// Do initial fetch
-	if !processStaticEntries() {
-		return
-	}
-
-	// Continue with ticker-based fetches
 	for {
+		if !r.readStaticEntries(ctx, &staticLog, &start, &end) {
+			// start keeps whatever progress was made, so the retry
+			// resumes where this attempt stopped.
+			if !sleep(ctx, staticRetryDelay) {
+				return
+			}
+		}
+
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if !processStaticEntries() {
-				return
-			}
 		}
 	}
 }
 
-// outputStaticDomain handles outputting a domain from a static CT log entry
-// It respects all the same options as the standard CT log output
-func (r *Runner) outputStaticDomain(domain string, entry *sunlight.TrimmedEntry) {
-	// Handle output directory mode
-	if r.options.OutputDir != "" && len(r.rootDomains) > 0 {
-		if err := r.writeToHostFile(domain, entry); err != nil {
-			if r.options.Verbose {
-				log.Printf("Error writing to file for %s: %v", domain, err)
+// readStaticEntries processes entries [*start, *end) of a static log and
+// then advances *end to the log's current size. It returns false on error,
+// leaving *start at the first entry that still needs processing.
+func (r *Runner) readStaticEntries(ctx context.Context, staticLog *types.StaticCtLog, start, end *int64) bool {
+	for i, entry := range staticLog.Client.UnauthenticatedTrimmedEntries(ctx, *start, *end) {
+		if ctx.Err() != nil {
+			return false
+		}
+
+		r.handleCert(entry.Subject.CommonName, entry.DNS, entry, func() types.CertificateInfo {
+			return types.CertificateInfo{
+				CommonName:   entry.Subject.CommonName,
+				Organization: entry.Subject.Organization,
+				SAN:          entry.DNS,
+				Domains:      append([]string{entry.Subject.CommonName}, entry.DNS...),
+				Source:       "static_ct",
 			}
-		}
-		return
+		})
+
+		*start = i + 1
 	}
 
-	// Handle actor mode
-	if r.useActor {
-		if utils.IsSubdomain(domain, r.rootDomains) {
-			r.actorEngine.Send(r.actorPID, &types.GungnirMessage{Domain: domain})
+	if err := staticLog.Client.Err(); err != nil {
+		if r.options.Verbose && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "Error reading entries for static log %s: %v\n", staticLog.Name, err)
 		}
-		return
+		return false
 	}
 
-	// Handle NATS mode
-	if r.natsPub {
-		if utils.IsSubdomain(domain, r.rootDomains) {
-			err := r.natsConn.Publish(r.options.NatsSubject, []byte(domain))
-			if err != nil {
-				log.Printf("Error writing to NATs: %v", err)
-			}
-		}
-		return
-	}
-
-	// Standard stdout output
-	if len(r.rootDomains) == 0 {
-		// No filtering, output all domains
-		if r.options.JsonOutput {
-			r.outputStaticJson(entry)
-		} else {
-			fmt.Println(domain)
-		}
-	} else {
-		// Filter by root domains
-		if utils.IsSubdomain(domain, r.rootDomains) {
-			if r.options.JsonOutput {
-				r.outputStaticJson(entry)
-			} else {
-				fmt.Println(domain)
-			}
-		}
-	}
-}
-
-// outputStaticJson outputs a static CT entry in JSON format matching the regular CT log output
-func (r *Runner) outputStaticJson(entry *sunlight.TrimmedEntry) {
-	certInfo := types.CertificateInfo{
-		CommonName:   entry.Subject.CommonName,
-		Organization: entry.Subject.Organization,
-		SAN:          entry.DNS,
-		Domains:      append([]string{entry.Subject.CommonName}, entry.DNS...),
-		Source:       "static_ct",
-	}
-	jsonData, err := json.Marshal(certInfo)
+	// Update positions
+	*start = *end
+	newEnd, err := r.getStaticTreeEnd(ctx, staticLog)
 	if err != nil {
-		if r.options.Verbose {
-			log.Printf("Error marshaling JSON for %s: %v", entry.Subject.CommonName, err)
+		if r.options.Verbose && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "Error getting tree end for static log %s: %v\n", staticLog.Name, err)
 		}
-		return
+		return false
 	}
-	fmt.Println(string(jsonData))
+	if newEnd > *end {
+		*end = newEnd
+	}
+	return true
 }
 
 func (r *Runner) processEntries(results *ct.GetEntriesResponse, start int64) {
-	index := start
-
-	for _, entry := range results.Entries {
-		index++
+	for i, entry := range results.Entries {
+		index := start + int64(i)
 		rle, err := ct.RawLogEntryFromLeaf(index, &entry)
 		if err != nil {
 			if r.options.Verbose {
-				fmt.Fprintf(os.Stderr, "Failed to get parse entry %d: %v", index, err)
+				fmt.Fprintf(os.Stderr, "Failed to parse entry %d: %v\n", index, err)
 			}
-			break
+			continue // One bad entry shouldn't cost us the rest of the batch.
 		}
 
 		switch entryType := rle.Leaf.TimestampedEntry.EntryType; entryType {
@@ -596,23 +678,144 @@ func (r *Runner) processEntries(results *ct.GetEntriesResponse, start int64) {
 	}
 }
 
-func (r *Runner) writeToHostFile(hostname string, data interface{}) error {
-	// Early return if no output directory specified or if root domains is empty
-	if r.options.OutputDir == "" || len(r.rootDomains) == 0 {
-		return nil
+func (r *Runner) logCertInfo(entry *ct.RawLogEntry) {
+	parsedEntry, err := entry.ToLogEntry()
+	if x509.IsFatal(err) || parsedEntry.X509Cert == nil {
+		if r.options.Verbose {
+			log.Printf("Process cert at index %d: <unparsed: %v>", entry.Index, err)
+		}
+		return
 	}
 
-	// Find matching root domain
-	var matchingRoot string
-	for root := range r.rootDomains {
-		if utils.IsSubdomain(hostname, map[string]bool{root: true}) {
-			matchingRoot = root
-			break
+	cert := parsedEntry.X509Cert
+	r.handleCert(cert.Subject.CommonName, cert.DNSNames, cert, func() types.CertificateInfo {
+		return utils.CertInfo(cert)
+	})
+}
+
+func (r *Runner) logPrecertInfo(entry *ct.RawLogEntry) {
+	parsedEntry, err := entry.ToLogEntry()
+	if x509.IsFatal(err) || parsedEntry.Precert == nil {
+		if r.options.Verbose {
+			log.Printf("Process precert at index %d: <unparsed: %v>", entry.Index, err)
+		}
+		return
+	}
+
+	cert := parsedEntry.Precert.TBSCertificate
+	r.handleCert(cert.Subject.CommonName, cert.DNSNames, cert, func() types.CertificateInfo {
+		return utils.CertInfo(cert)
+	})
+}
+
+// handleCert sends the names on one certificate to whichever output is
+// configured. Every kind of log entry goes through here, so all of them
+// respect the same options.
+//
+// fileData is what gets written in JSON output directory mode, and info
+// builds the JSON printed in stdout mode; it is only called when needed.
+func (r *Runner) handleCert(commonName string, dnsNames []string, fileData any, info func() types.CertificateInfo) {
+	// The common name is nearly always repeated in the SANs.
+	names := make([]string, 0, len(dnsNames)+1)
+	seen := make(map[string]struct{}, len(dnsNames)+1)
+	for _, name := range append([]string{commonName}, dnsNames...) {
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return
+	}
+
+	roots := r.roots()
+
+	switch {
+	case r.options.OutputDir != "" && len(roots) > 0:
+		// Output directory mode
+		for _, name := range names {
+			if err := r.writeToHostFile(name, fileData, roots); err != nil {
+				if r.options.Verbose {
+					log.Printf("Error writing to file for %s: %v", name, err)
+				}
+			}
+		}
+
+	case r.options.OnDomain != nil:
+		// Callback mode: filtered only if a root list was configured
+		r.deliver(names, roots, r.filterRoots.Load(), r.options.OnDomain)
+
+	case r.natsConn != nil:
+		// NATS mode: always filtered
+		r.deliver(names, roots, true, func(domain string) {
+			if err := r.natsConn.Publish(r.options.NatsSubject, []byte(domain)); err != nil {
+				log.Printf("Error writing to NATs: %v", err)
+			}
+		})
+
+	case len(roots) == 0:
+		// Standard stdout output, no filtering: output all domains
+		if r.options.JsonOutput {
+			printJson(info())
+			return
+		}
+		for _, name := range names {
+			fmt.Println(name)
+		}
+
+	default:
+		// Standard stdout output, filtered by root domains
+		matched := false
+		for _, name := range names {
+			if !utils.IsSubdomain(utils.NormalizeDomain(name), roots) {
+				continue
+			}
+			if !r.options.JsonOutput {
+				fmt.Println(name)
+			}
+			matched = true
+		}
+		if matched && r.options.JsonOutput {
+			printJson(info())
 		}
 	}
+}
 
-	// If no matching root domain found, return
-	if matchingRoot == "" {
+// deliver passes names to send for the machine-readable outputs. Names are
+// normalized (lowercased, wildcard label removed), optionally filtered
+// against the root domains, and dropped if they were delivered recently.
+func (r *Runner) deliver(names []string, roots map[string]bool, filter bool, send func(domain string)) {
+	for _, name := range names {
+		domain := utils.NormalizeDomain(name)
+		if domain == "" {
+			continue
+		}
+		if filter && !utils.IsSubdomain(domain, roots) {
+			continue
+		}
+		if r.recent.seen(domain) {
+			continue
+		}
+		send(domain)
+	}
+}
+
+func printJson(info types.CertificateInfo) {
+	jsonData, err := json.Marshal(info)
+	if err != nil {
+		return
+	}
+	fmt.Println(string(jsonData))
+}
+
+func (r *Runner) writeToHostFile(hostname string, data interface{}, roots map[string]bool) error {
+	// Find matching root domain
+	matchingRoot, ok := utils.MatchRoot(utils.NormalizeDomain(hostname), roots)
+	if !ok {
 		return nil
 	}
 
@@ -664,7 +867,6 @@ func (r *Runner) writeToHostFile(hostname string, data interface{}) error {
 		}
 		output = string(jsonData) + "\n"
 	} else {
-		// output = fmt.Sprintf("Hostname: %s\nData: %v\n---\n", hostname, data)
 		output = fmt.Sprintf("Hostname: %s\n", hostname)
 	}
 
@@ -673,168 +875,4 @@ func (r *Runner) writeToHostFile(hostname string, data interface{}) error {
 	}
 
 	return nil
-}
-
-func (r *Runner) logCertInfo(entry *ct.RawLogEntry) {
-	parsedEntry, err := entry.ToLogEntry()
-	if x509.IsFatal(err) || parsedEntry.X509Cert == nil {
-		log.Printf("Process cert at index %d: <unparsed: %v>", entry.Index, err)
-		return
-	}
-
-	// Only process if we have root domains and output directory
-	if r.options.OutputDir != "" && len(r.rootDomains) > 0 {
-		// Handle CommonName
-		if parsedEntry.X509Cert.Subject.CommonName != "" {
-			if err := r.writeToHostFile(parsedEntry.X509Cert.Subject.CommonName, parsedEntry.X509Cert); err != nil {
-				if r.options.Verbose {
-					log.Printf("Error writing to file for %s: %v", parsedEntry.X509Cert.Subject.CommonName, err)
-				}
-			}
-		}
-
-		// Handle DNS names
-		for _, domain := range parsedEntry.X509Cert.DNSNames {
-			if err := r.writeToHostFile(domain, parsedEntry.X509Cert); err != nil {
-				if r.options.Verbose {
-					log.Printf("Error writing to file for %s: %v", domain, err)
-				}
-			}
-		}
-	} else if r.useActor {
-		if utils.IsSubdomain(parsedEntry.X509Cert.Subject.CommonName, r.rootDomains) {
-			r.actorEngine.Send(r.actorPID, &types.GungnirMessage{Domain: parsedEntry.X509Cert.Subject.CommonName})
-		}
-		for _, domain := range parsedEntry.X509Cert.DNSNames {
-			if utils.IsSubdomain(domain, r.rootDomains) {
-				r.actorEngine.Send(r.actorPID, &types.GungnirMessage{Domain: domain})
-			}
-		}
-	} else if r.natsPub {
-		if utils.IsSubdomain(parsedEntry.X509Cert.Subject.CommonName, r.rootDomains) {
-			err := r.natsConn.Publish(r.options.NatsSubject, []byte(parsedEntry.X509Cert.Subject.CommonName))
-			if err != nil {
-				log.Printf("Error writing to NATs: %v", err)
-			}
-		}
-		for _, domain := range parsedEntry.X509Cert.DNSNames {
-			if utils.IsSubdomain(domain, r.rootDomains) {
-				err := r.natsConn.Publish(r.options.NatsSubject, []byte(domain))
-				if err != nil {
-					log.Printf("Error writing to NATs: %v", err)
-				}
-			}
-		}
-	} else {
-		// Original stdout output behavior
-		if len(r.rootDomains) == 0 {
-			if r.options.JsonOutput {
-				utils.JsonOutput(parsedEntry.X509Cert)
-			} else {
-				fmt.Println(parsedEntry.X509Cert.Subject.CommonName)
-				for _, domain := range parsedEntry.X509Cert.DNSNames {
-					fmt.Println(domain)
-				}
-			}
-		} else {
-			if utils.IsSubdomain(parsedEntry.X509Cert.Subject.CommonName, r.rootDomains) {
-				if r.options.JsonOutput {
-					utils.JsonOutput(parsedEntry.X509Cert)
-				} else {
-					fmt.Println(parsedEntry.X509Cert.Subject.CommonName)
-				}
-			}
-			for _, domain := range parsedEntry.X509Cert.DNSNames {
-				if utils.IsSubdomain(domain, r.rootDomains) {
-					if r.options.JsonOutput {
-						utils.JsonOutput(parsedEntry.X509Cert)
-					} else {
-						fmt.Println(domain)
-					}
-				}
-			}
-		}
-	}
-}
-
-func (r *Runner) logPrecertInfo(entry *ct.RawLogEntry) {
-	parsedEntry, err := entry.ToLogEntry()
-	if x509.IsFatal(err) || parsedEntry.Precert == nil {
-		log.Printf("Process precert at index %d: <unparsed: %v>", entry.Index, err)
-		return
-	}
-
-	// Only process if we have root domains and output directory
-	if r.options.OutputDir != "" && len(r.rootDomains) > 0 {
-		// Handle CommonName
-		if parsedEntry.Precert.TBSCertificate.Subject.CommonName != "" {
-			if err := r.writeToHostFile(parsedEntry.Precert.TBSCertificate.Subject.CommonName, parsedEntry.Precert.TBSCertificate); err != nil {
-				if r.options.Verbose {
-					log.Printf("Error writing to file for %s: %v", parsedEntry.Precert.TBSCertificate.Subject.CommonName, err)
-				}
-			}
-		}
-
-		// Handle DNS names
-		for _, domain := range parsedEntry.Precert.TBSCertificate.DNSNames {
-			if err := r.writeToHostFile(domain, parsedEntry.Precert.TBSCertificate); err != nil {
-				if r.options.Verbose {
-					log.Printf("Error writing to file for %s: %v", domain, err)
-				}
-			}
-		}
-	} else if r.useActor {
-		if utils.IsSubdomain(parsedEntry.Precert.TBSCertificate.Subject.CommonName, r.rootDomains) {
-			r.actorEngine.Send(r.actorPID, &types.GungnirMessage{Domain: parsedEntry.Precert.TBSCertificate.Subject.CommonName})
-		}
-		for _, domain := range parsedEntry.Precert.TBSCertificate.DNSNames {
-			if utils.IsSubdomain(domain, r.rootDomains) {
-				r.actorEngine.Send(r.actorPID, &types.GungnirMessage{Domain: domain})
-			}
-		}
-	} else if r.natsPub {
-		if utils.IsSubdomain(parsedEntry.Precert.TBSCertificate.Subject.CommonName, r.rootDomains) {
-			err := r.natsConn.Publish(r.options.NatsSubject, []byte(parsedEntry.Precert.TBSCertificate.Subject.CommonName))
-			if err != nil {
-				log.Printf("Error writing to NATs: %v", err)
-			}
-		}
-		for _, domain := range parsedEntry.Precert.TBSCertificate.DNSNames {
-			if utils.IsSubdomain(domain, r.rootDomains) {
-				err := r.natsConn.Publish(r.options.NatsSubject, []byte(domain))
-				if err != nil {
-					log.Printf("Error writing to NATs: %v", err)
-				}
-			}
-		}
-	} else {
-		// Original stdout output behavior
-		if len(r.rootDomains) == 0 {
-			if r.options.JsonOutput {
-				utils.JsonOutput(parsedEntry.Precert.TBSCertificate)
-			} else {
-				fmt.Println(parsedEntry.Precert.TBSCertificate.Subject.CommonName)
-				for _, domain := range parsedEntry.Precert.TBSCertificate.DNSNames {
-					fmt.Println(domain)
-				}
-			}
-		} else {
-			if utils.IsSubdomain(parsedEntry.Precert.TBSCertificate.Subject.CommonName, r.rootDomains) {
-				if r.options.JsonOutput {
-					utils.JsonOutput(parsedEntry.Precert.TBSCertificate)
-				} else {
-					fmt.Println(parsedEntry.Precert.TBSCertificate.Subject.CommonName)
-				}
-			}
-			for _, domain := range parsedEntry.Precert.TBSCertificate.DNSNames {
-				if utils.IsSubdomain(domain, r.rootDomains) {
-					if r.options.JsonOutput {
-						utils.JsonOutput(parsedEntry.Precert.TBSCertificate)
-					} else {
-						fmt.Println(domain)
-					}
-				}
-			}
-		}
-	}
 }
