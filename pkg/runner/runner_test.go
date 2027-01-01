@@ -25,7 +25,7 @@ func newTestRunner(options *Options) (*Runner, func() []string) {
 	}
 	r := &Runner{
 		options:        options,
-		rateLimitMap:   defaultRateLimitMap,
+		fetchPolicies:  defaultFetchPolicies,
 		recent:         newRecentSet(recentMaxSize, recentMaxAge),
 		entryTasksChan: make(chan types.EntryTask, 1),
 	}
@@ -240,4 +240,58 @@ func TestWatcherReloadsRootList(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForRoot("example.io")
+}
+
+func TestPlanChunks(t *testing.T) {
+	cases := []struct {
+		start, end int64
+		max        int
+		want       []chunk
+	}{
+		{0, 0, 4, nil},
+		{10, 5, 4, nil},
+		{100, 120, 4, []chunk{{100, 120}}},
+		{0, 256, 4, []chunk{{0, 256}}},
+		{250, 300, 4, []chunk{{250, 256}, {256, 300}}},
+		{250, 2000, 3, []chunk{{250, 256}, {256, 512}, {512, 768}}},
+		{250, 2000, 1, []chunk{{250, 256}}},
+		{512, 1024, 4, []chunk{{512, 768}, {768, 1024}}},
+	}
+	for _, c := range cases {
+		if got := planChunks(c.start, c.end, c.max); !slices.Equal(got, c.want) {
+			t.Errorf("planChunks(%d, %d, %d) = %v, want %v", c.start, c.end, c.max, got, c.want)
+		}
+	}
+}
+
+func TestBackoffRamps(t *testing.T) {
+	var b backoff
+
+	// Repeated failures double the wait up to the cap.
+	want := []time.Duration{2, 4, 8, 16, 32, 60, 60}
+	for i, w := range want {
+		if got := b.failure(); got != w*time.Second {
+			t.Errorf("failure %d: wait %s, want %s", i+1, got, w*time.Second)
+		}
+	}
+
+	// A success eases it off rather than resetting it.
+	b.success()
+	if got := b.failure(); got != 60*time.Second {
+		t.Errorf("after one success: wait %s, want 1m0s", got)
+	}
+
+	// Enough successes bring it all the way back down.
+	for range 10 {
+		b.success()
+	}
+	if got := b.failure(); got != 2*time.Second {
+		t.Errorf("after recovery: wait %s, want 2s", got)
+	}
+
+	// An occasional failure between successes stays quick.
+	b.success()
+	if got := b.failure(); got != 2*time.Second {
+		t.Errorf("occasional failure: wait %s, want 2s", got)
+	}
 }

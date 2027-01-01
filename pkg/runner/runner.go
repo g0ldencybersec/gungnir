@@ -27,26 +27,62 @@ import (
 
 // Global variables
 var (
-	logListUrl          = "https://www.gstatic.com/ct/log_list/v3/all_logs_list.json"
-	defaultRateLimitMap = map[string]time.Duration{
-		"Google":        time.Millisecond * 1,
-		"Sectigo":       time.Second * 4,
-		"Let's Encrypt": time.Second * 1,
-		"DigiCert":      time.Second * 1,
-		"TrustAsia":     time.Second * 1,
+	logListUrl = "https://www.gstatic.com/ct/log_list/v3/all_logs_list.json"
+
+	// defaultFetchPolicies is matched against the log's name.
+	defaultFetchPolicies = map[string]fetchPolicy{
+		"Google":        {interval: time.Millisecond * 1, parallel: 1},
+		"Sectigo":       {interval: time.Second * 1, parallel: 4},
+		"Let's Encrypt": {interval: time.Second * 1, parallel: 4},
+		"DigiCert":      {interval: time.Second * 1, parallel: 4},
+		"TrustAsia":     {interval: time.Second * 1, parallel: 1},
 	}
+	fallbackFetchPolicy = fetchPolicy{interval: time.Second, parallel: 2}
 )
+
+// fetchPolicy is how hard an RFC 6962 log is polled.
+type fetchPolicy struct {
+	// interval is the time between polls.
+	interval time.Duration
+	// parallel is the most get-entries requests sent at once when the log
+	// is further ahead than one request can cover. Logs cap a response at
+	// entryChunk entries, so a busy log can't be followed one request at a
+	// time.
+	parallel int
+}
+
+// chunk is a range of log entries, [start, end).
+type chunk struct{ start, end int64 }
+
+// planChunks splits [start, end) into at most max ranges that each stop at a
+// multiple of entryChunk, which is where logs cut a get-entries response.
+func planChunks(start, end int64, max int) []chunk {
+	var chunks []chunk
+	for start < end && len(chunks) < max {
+		stop := min((start/entryChunk+1)*entryChunk, end)
+		chunks = append(chunks, chunk{start, stop})
+		start = stop
+	}
+	return chunks
+}
 
 const (
 	// logListRefreshInterval is how often the log list is re-fetched so a
 	// long-running process picks up newly added logs.
 	logListRefreshInterval = 6 * time.Hour
 
-	// sthRetryDelay is the wait after a failed tree head fetch.
-	sthRetryDelay = 60 * time.Second
+	// A failed request to a log is retried after backoffMin. Each further
+	// failure doubles the wait, up to backoffMax; each success halves it.
+	backoffMin = 2 * time.Second
+	backoffMax = 60 * time.Second
 
-	// staticRetryDelay is the wait after a static log read fails.
-	staticRetryDelay = 30 * time.Second
+	// entryChunk is the most entries the RFC 6962 logs return per request.
+	// They also end a response at a multiple of it.
+	entryChunk = 256
+
+	// parallelRecovery is how many clean polls in a row it takes to add
+	// back one parallel request after an error halved them.
+	parallelRecovery = 10
 
 	// watchDebounce groups a burst of writes to the root list into one reload.
 	watchDebounce = 250 * time.Millisecond
@@ -72,7 +108,7 @@ type Runner struct {
 	// empty one.
 	filterRoots atomic.Bool
 
-	rateLimitMap   map[string]time.Duration
+	fetchPolicies  map[string]fetchPolicy
 	entryTasksChan chan types.EntryTask
 	watcher        *fsnotify.Watcher
 	outputMutex    sync.Mutex
@@ -214,9 +250,9 @@ func fetchLogs() ([]types.CtLog, []types.StaticCtLog, error) {
 
 func NewRunner(options *Options) (*Runner, error) {
 	runner := &Runner{
-		options:      options,
-		rateLimitMap: defaultRateLimitMap,
-		recent:       newRecentSet(recentMaxSize, recentMaxAge),
+		options:       options,
+		fetchPolicies: defaultFetchPolicies,
+		recent:        newRecentSet(recentMaxSize, recentMaxAge),
 	}
 
 	if options.RootDomains != nil {
@@ -388,6 +424,30 @@ refreshLoop:
 	fmt.Fprintf(os.Stderr, "Gracefully shutdown all routines\n")
 }
 
+// backoff is the ramping retry delay for one log. Repeated failures wait
+// longer and longer; it eases off again as requests start succeeding, so a
+// log that fails now and then is retried quickly while one that is down or
+// rate limiting us is left alone for up to backoffMax at a time.
+type backoff struct {
+	wait time.Duration
+}
+
+// failure returns how long to wait before the next attempt.
+func (b *backoff) failure() time.Duration {
+	b.wait = min(max(b.wait*2, backoffMin), backoffMax)
+	return b.wait
+}
+
+// success eases the delay off. It halves rather than resets, so one good
+// response in the middle of a run of failures doesn't start the ramp again
+// from the bottom.
+func (b *backoff) success() {
+	b.wait /= 2
+	if b.wait < backoffMin {
+		b.wait = 0
+	}
+}
+
 // sleep waits for d, returning false early if ctx is cancelled.
 func sleep(ctx context.Context, d time.Duration) bool {
 	timer := time.NewTimer(d)
@@ -424,13 +484,19 @@ func (r *Runner) entryWorker(ctx context.Context) {
 }
 
 func (r *Runner) scanLog(ctx context.Context, ctl types.CtLog) {
-	tickerDuration := time.Second // Default duration
-	for key := range r.rateLimitMap {
+	policy := fallbackFetchPolicy
+	for key, p := range r.fetchPolicies {
 		if strings.Contains(ctl.Name, key) {
-			tickerDuration = r.rateLimitMap[key]
+			policy = p
 			break
 		}
 	}
+
+	// Errors halve the number of parallel requests and lengthen the retry
+	// delay; both recover as the log starts answering again.
+	var retry backoff
+	parallel := policy.parallel
+	cleanPolls := 0
 
 	// Is this a google log?
 	IsGoogleLog := strings.Contains(ctl.Name, "Google")
@@ -447,14 +513,15 @@ func (r *Runner) scanLog(ctx context.Context, ctl types.CtLog) {
 		if r.options.Verbose {
 			fmt.Fprintf(os.Stderr, "Attempt %d: Failed to get initial STH for log %s: %v\n", attempt, ctl.Client.BaseURI(), err)
 		}
-		if !sleep(ctx, sthRetryDelay) {
+		if !sleep(ctx, retry.failure()) {
 			return
 		}
 	}
+	retry.success()
 
 	start = max(end-20, 0)
 
-	ticker := time.NewTicker(tickerDuration)
+	ticker := time.NewTicker(policy.interval)
 	defer ticker.Stop()
 
 	for {
@@ -467,11 +534,12 @@ func (r *Runner) scanLog(ctx context.Context, ctl types.CtLog) {
 					if r.options.Verbose {
 						fmt.Fprintf(os.Stderr, "Failed to update STH: %v\n", err)
 					}
-					if !sleep(ctx, sthRetryDelay) {
+					if !sleep(ctx, retry.failure()) {
 						return
 					}
 					continue
 				}
+				retry.success()
 				if r.options.Debug {
 					if end-start > 25 {
 						fmt.Fprintf(os.Stderr, "%s is behind by: %d\n", ctl.Name, end-start)
@@ -492,11 +560,12 @@ func (r *Runner) scanLog(ctx context.Context, ctl types.CtLog) {
 						if r.options.Verbose {
 							fmt.Fprintf(os.Stderr, "Error fetching entries for %s: %v\n", ctl.Name, err)
 						}
-						if !sleep(ctx, 30*time.Second) {
+						if !sleep(ctx, retry.failure()) {
 							return
 						}
 						break // Break this loop on error, wait for the next ticker tick.
 					}
+					retry.success()
 
 					if len(entries.Entries) == 0 {
 						break // No more entries to process, break the loop.
@@ -509,23 +578,64 @@ func (r *Runner) scanLog(ctx context.Context, ctl types.CtLog) {
 				continue // Continue with the outer loop.
 			}
 
-			// Non Google handler
-			entries, err := ctl.Client.GetRawEntries(ctx, start, end)
-			if err != nil {
-				if r.options.Verbose {
-					fmt.Fprintf(os.Stderr, "Error fetching entries for %s: %v\n", ctl.Name, err)
+			// Non Google handler: when we are more than one response
+			// behind, fetch several chunks at once.
+			chunks := planChunks(start, end, parallel)
+			responses := make([]*ct.GetEntriesResponse, len(chunks))
+			errs := make([]error, len(chunks))
+
+			var fetches sync.WaitGroup
+			for i, c := range chunks {
+				fetches.Add(1)
+				go func() {
+					defer fetches.Done()
+					// get-entries takes an inclusive end.
+					responses[i], errs[i] = ctl.Client.GetRawEntries(ctx, c.start, c.end-1)
+				}()
+			}
+			fetches.Wait()
+
+			// Take the responses in order, stopping at the first gap so
+			// start only ever moves over entries we actually have.
+			var fetchErr error
+			for i, c := range chunks {
+				if errs[i] != nil {
+					fetchErr = errs[i]
+					break
 				}
-				if !sleep(ctx, 60*time.Second) {
+				got := int64(len(responses[i].Entries))
+				if got == 0 {
+					break
+				}
+				if !r.enqueue(ctx, types.EntryTask{Entries: responses[i], Index: start}) {
 					return
+				}
+				start += got
+				if got < c.end-c.start {
+					break // Short response: the later chunks don't follow on.
+				}
+			}
+
+			if fetchErr == nil {
+				retry.success()
+				if cleanPolls++; cleanPolls >= parallelRecovery && parallel < policy.parallel {
+					parallel++
+					cleanPolls = 0
 				}
 				continue
 			}
 
-			if len(entries.Entries) > 0 {
-				if !r.enqueue(ctx, types.EntryTask{Entries: entries, Index: start}) {
-					return
-				}
-				start += int64(len(entries.Entries))
+			if ctx.Err() != nil {
+				return
+			}
+			wait := retry.failure()
+			parallel = max(parallel/2, 1)
+			cleanPolls = 0
+			if r.options.Verbose {
+				fmt.Fprintf(os.Stderr, "Error fetching entries for %s, retrying in %s: %v\n", ctl.Name, wait, fetchErr)
+			}
+			if !sleep(ctx, wait) {
+				return
 			}
 		}
 	}
@@ -571,6 +681,8 @@ func (r *Runner) getStaticTreeEnd(ctx context.Context, client *types.StaticCtLog
 // scanStaticLog monitors a static/tiled CT log and processes entries. Errors
 // are retried after a pause: it only returns when ctx is cancelled.
 func (r *Runner) scanStaticLog(ctx context.Context, staticLog types.StaticCtLog) {
+	var retry backoff
+
 	// Get initial tree end
 	var end int64
 	for {
@@ -582,10 +694,11 @@ func (r *Runner) scanStaticLog(ctx context.Context, staticLog types.StaticCtLog)
 		if r.options.Verbose {
 			fmt.Fprintf(os.Stderr, "Error getting tree size for static log %s: %v\n", staticLog.Name, err)
 		}
-		if !sleep(ctx, staticRetryDelay) {
+		if !sleep(ctx, retry.failure()) {
 			return
 		}
 	}
+	retry.success()
 
 	// Start slightly behind to catch recent entries
 	start := max(end-200, 0)
@@ -594,10 +707,31 @@ func (r *Runner) scanStaticLog(ctx context.Context, staticLog types.StaticCtLog)
 	defer ticker.Stop()
 
 	for {
-		if !r.readStaticEntries(ctx, &staticLog, &start, &end) {
+		// Refresh the tree size right before reading. The last tile of a
+		// growing log is a partial one, and logs stop serving a partial
+		// tile once it fills up, so reading up to a stale size asks for a
+		// tile that no longer exists.
+		newEnd, err := r.getStaticTreeEnd(ctx, &staticLog)
+		if err == nil && newEnd > end {
+			end = newEnd
+		}
+		if err == nil {
+			err = r.readStaticEntries(ctx, &staticLog, &start, end)
+		}
+
+		if err == nil {
+			retry.success()
+		} else {
+			if ctx.Err() != nil {
+				return
+			}
+			if r.options.Verbose {
+				fmt.Fprintf(os.Stderr, "Error reading static log %s: %v\n", staticLog.Name, err)
+			}
 			// start keeps whatever progress was made, so the retry
-			// resumes where this attempt stopped.
-			if !sleep(ctx, staticRetryDelay) {
+			// resumes where this attempt stopped. A log that keeps
+			// failing is retried less and less often.
+			if !sleep(ctx, retry.failure()) {
 				return
 			}
 		}
@@ -610,13 +744,16 @@ func (r *Runner) scanStaticLog(ctx context.Context, staticLog types.StaticCtLog)
 	}
 }
 
-// readStaticEntries processes entries [*start, *end) of a static log and
-// then advances *end to the log's current size. It returns false on error,
-// leaving *start at the first entry that still needs processing.
-func (r *Runner) readStaticEntries(ctx context.Context, staticLog *types.StaticCtLog, start, end *int64) bool {
-	for i, entry := range staticLog.Client.UnauthenticatedTrimmedEntries(ctx, *start, *end) {
+// readStaticEntries processes entries [*start, end) of a static log. On
+// error it leaves *start at the first entry that still needs processing.
+func (r *Runner) readStaticEntries(ctx context.Context, staticLog *types.StaticCtLog, start *int64, end int64) error {
+	if *start >= end {
+		return nil
+	}
+
+	for i, entry := range staticLog.Client.UnauthenticatedTrimmedEntries(ctx, *start, end) {
 		if ctx.Err() != nil {
-			return false
+			return ctx.Err()
 		}
 
 		r.handleCert(entry.Subject.CommonName, entry.DNS, entry, func() types.CertificateInfo {
@@ -632,26 +769,7 @@ func (r *Runner) readStaticEntries(ctx context.Context, staticLog *types.StaticC
 		*start = i + 1
 	}
 
-	if err := staticLog.Client.Err(); err != nil {
-		if r.options.Verbose && ctx.Err() == nil {
-			fmt.Fprintf(os.Stderr, "Error reading entries for static log %s: %v\n", staticLog.Name, err)
-		}
-		return false
-	}
-
-	// Update positions
-	*start = *end
-	newEnd, err := r.getStaticTreeEnd(ctx, staticLog)
-	if err != nil {
-		if r.options.Verbose && ctx.Err() == nil {
-			fmt.Fprintf(os.Stderr, "Error getting tree end for static log %s: %v\n", staticLog.Name, err)
-		}
-		return false
-	}
-	if newEnd > *end {
-		*end = newEnd
-	}
-	return true
+	return staticLog.Client.Err()
 }
 
 func (r *Runner) processEntries(results *ct.GetEntriesResponse, start int64) {
